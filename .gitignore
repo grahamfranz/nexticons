@@ -1,0 +1,9 @@
+# Downloaded software and extracted artwork stay out of the repository
+/archive/
+/icons/
+/icons-*/
+*.tar.gz
+*.png
+*.part
+__pycache__/
+/old/
