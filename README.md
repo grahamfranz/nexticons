@@ -10,7 +10,8 @@ Needs Python 3.8+, [Pillow](https://python-pillow.org/), and `gzip` for old `.Z`
 python3 nexticons.py Opener.3.4b.I.b.tar.gz -o icons
 ```
 
-Inputs can be archives, programs, TIFFs or folders. Icons are sorted into `apps/`, `docs/`
+Inputs can be archives, NeXT CD images (`.iso`), programs, TIFFs or folders. Icons are
+sorted into `apps/`, `docs/`
 and `other/`, with grayscale ones under `gray/`. `index.tsv` lists where each came from.
 
 - `--size 0` keeps every image size, not just 48×48

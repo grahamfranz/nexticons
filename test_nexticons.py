@@ -181,6 +181,70 @@ class Binaries(unittest.TestCase):
         self.assertEqual(list(nx.macho_slices(java)), [])
 
 
+def disc(tree):
+    """Build a small NeXT CD image from nested {name: dict or bytes}."""
+    start, bsize, fsize, inodes, blocks = 80 * 2048, 8192, 2048, {}, []
+    first = 64  # fragment where file data begins
+
+    def store(data):
+        """Append 8K blocks and return their fragment numbers."""
+        at = [first + 4 * (len(blocks) + i) for i in range(-(-len(data) // bsize))]
+        blocks.extend(data[i:i + bsize].ljust(bsize, b"\0") for i in range(0, len(data), bsize))
+        return at
+
+    def add(node, number, parent):
+        data = node
+        if isinstance(node, dict):
+            data = b""
+            children = {".": number, "..": parent}
+            for name, child in node.items():
+                children[name] = len(inodes) + 3
+                inodes[children[name]] = None
+                add(child, children[name], number)
+            for name, child in children.items():
+                raw = name.encode() + b"\0" * (4 - len(name) % 4)
+                data += struct.pack(">IHH", child, 8 + len(raw), len(name)) + raw
+        at = store(data)
+        direct, rest = at[:12], at[12:]
+        single = store(struct.pack(">2048I", *rest, *[0] * (2048 - len(rest)))) if rest else [0]
+        mode = 0o040755 if isinstance(node, dict) else 0o100644
+        inodes[number] = (struct.pack(">HHIQ24x", mode, 1, 0, len(data))
+                          + struct.pack(">15I", *direct, *[0] * (12 - len(direct)), *single, 0, 0)
+                          ).ljust(128, b"\0")
+
+    add(tree, 2, 2)
+    sb = bytearray(8192)
+    for offset, value in {16: 16, 24: 0, 28: -1, 48: bsize, 52: fsize, 184: 512, 188: 4096,
+                          1372: 0x11954}.items():
+        struct.pack_into(">i", sb, offset, value)
+    label = bytearray(start)
+    label[:4] = b"dlV3"
+    struct.pack_into(">I", label, 92, 2048)
+    struct.pack_into(">H", label, 112, 80)
+    table = b"".join(inodes.get(i, bytes(128)) for i in range(512))
+    body = (bytes(8192) + sb).ljust(16 * fsize, b"\0") + table
+    return bytes(label) + body.ljust(first * fsize, b"\0") + b"".join(blocks)
+
+
+class Discs(unittest.TestCase):
+    def test_files_including_large_ones(self):
+        big = bytes(range(256)) * 600  # needs an indirect block
+        image = disc({"NextApps": {"Mail.app": {"Mail": big}}, "readme": b"hi"})
+        problems = []
+        self.assertEqual(dict(nx.Disc(image).files(problems)),
+                         {"NextApps/Mail.app/Mail": big, "readme": b"hi"})
+        self.assertEqual(problems, [])
+
+    def test_incomplete_image_is_reported(self):
+        image, problems = disc({"a": b"x" * 9000, "b": b"y"}), []
+        list(nx.Disc(image[:-20000]).files(problems))
+        self.assertTrue(problems)
+
+    def test_bundle_name(self):
+        self.assertEqual(nx.bundle_name("NextApps/Mail.app/English.lproj/x.tiff"), "Mail")
+        self.assertEqual(nx.bundle_name("usr/lib/icons/x.tiff"), "icons")
+
+
 class CommandLine(unittest.TestCase):
     def test_nested_archive_to_png(self):
         def tar(files, mode):

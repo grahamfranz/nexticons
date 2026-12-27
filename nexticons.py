@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Extract icons from NeXTSTEP / OPENSTEP software as PNGs.
 
-Reads .tar.gz, .tar.Z, .tar.bz2, .zip and similar archives, plus plain files and
-folders. Finds loose TIFFs and the icons embedded in NeXT Mach-O programs.
+Reads .tar.gz, .tar.Z, .tar.bz2, .zip and similar archives, NeXT CD images, and
+plain files and folders. Finds loose TIFFs and the icons embedded in NeXT Mach-O programs.
 Archives are read in memory: nothing is unpacked to disk and nothing is run.
 """
 import argparse
@@ -217,6 +217,105 @@ def decode(data, tags):
     return Image.frombytes("RGBA", (width, height), bytes(out))
 
 
+# ---- NeXT discs -----------------------------------------------------------
+
+class Disc:
+    """Read-only access to the big-endian BSD filesystem on a NeXT CD image."""
+
+    def __init__(self, data):
+        self.data = data
+        sector = struct.unpack(">I", data[92:96])[0]
+        front = struct.unpack(">H", data[112:114])[0]
+        self.start = front * sector + struct.unpack(">I", data[172:176])[0] * sector
+        sb = self.start + 8192
+        if data[sb + 1372:sb + 1376] != b"\x00\x01\x19\x54":
+            raise ValueError("no NeXT filesystem found")
+
+        def field(offset):
+            return struct.unpack(">i", data[sb + offset:sb + offset + 4])[0]
+        self.iblkno, self.cgoffset, self.cgmask = field(16), field(24), field(28)
+        self.bsize, self.fsize = field(48), field(52)
+        self.ipg, self.fpg = field(184), field(188)
+
+    def at(self, fragment, size):
+        start = self.start + fragment * self.fsize
+        return self.data[start:start + size]
+
+    def inode(self, number):
+        """Return (mode, size, block pointers)."""
+        group, index = divmod(number, self.ipg)
+        base = self.fpg * group + self.cgoffset * (group & ~self.cgmask) + self.iblkno
+        start = self.start + base * self.fsize + index * 128
+        raw = self.data[start:start + 128]
+        return (struct.unpack(">H", raw[:2])[0], struct.unpack(">Q", raw[8:16])[0],
+                struct.unpack(">15I", raw[40:100]))
+
+    def blocks(self, pointers):
+        yield from pointers[:12]
+        for level, pointer in enumerate(pointers[12:], 1):
+            yield from self.indirect(pointer, level)
+
+    def indirect(self, pointer, level):
+        count = self.bsize // 4
+        table = struct.unpack(f">{count}I", self.at(pointer, self.bsize)) if pointer \
+            else (0,) * count
+        for entry in table:
+            if level == 1:
+                yield entry
+            else:
+                yield from self.indirect(entry, level - 1)
+
+    def read(self, size, pointers):
+        out = bytearray()
+        for block in self.blocks(pointers):
+            if len(out) >= size:
+                break
+            want = min(self.bsize, size - len(out))
+            chunk = self.at(block, want) if block else bytes(want)
+            if len(chunk) < want:
+                raise ValueError("disc image is incomplete")
+            out += chunk
+        return bytes(out)
+
+    def files(self, problems):
+        """Yield (path, bytes) for every regular file; add unreadable ones to problems."""
+        todo, seen = [(2, "")], {2}  # inode 2 is the root folder
+        while todo:
+            number, path = todo.pop()
+            try:
+                mode, size, pointers = self.inode(number)
+                kind = mode & 0o170000
+                if kind not in (0o040000, 0o100000) or size > MAX_SIZE:
+                    continue
+                data = self.read(size, pointers)
+                if kind == 0o100000:
+                    yield path, data
+                    continue
+                pos, entries = 0, []
+                while pos + 8 <= len(data):
+                    child, length, n = struct.unpack(">IHH", data[pos:pos + 8])
+                    name = data[pos + 8:pos + 8 + n].decode("latin1")
+                    if child and child not in seen and name not in (".", ".."):
+                        seen.add(child)
+                        entries.append((child, f"{path}/{name}" if path else name))
+                    if length < 8:
+                        break
+                    pos += length
+                todo += sorted(entries, key=lambda e: e[1], reverse=True)
+            except (struct.error, ValueError) as e:
+                problems.append((path or "(disc)", repr(e)))
+
+
+def bundle_name(path):
+    """'NextApps/Mail.app/English.lproj/x.tiff' -> 'Mail'; otherwise the parent folder."""
+    folders = path.split("/")[:-1]
+    for folder in reversed(folders):
+        stem, ext = os.path.splitext(folder)
+        if stem and ext and ext not in (".lproj", ".nib"):
+            return stem
+    return folders[-1] if folders else "disc"
+
+
 # ---- Archives -------------------------------------------------------------
 
 def decompress(data):
@@ -287,7 +386,14 @@ def scan(job):
     try:
         with open(path, "rb") as f:
             data = f.read()
-        for name, content in members(data, os.path.basename(path)):
+        disc = data[:4] == b"dlV3"
+        unread = []
+        if disc:
+            files = (m for name, content in Disc(data).files(unread)
+                     for m in _nested(name, content, 0))
+        else:
+            files = members(data, os.path.basename(path))
+        for name, content in files:
             count += 1
             found = []
             if content[:4] in TIFF_MAGIC:
@@ -315,8 +421,10 @@ def scan(job):
                         continue
                     embedded = segment == "__ICON"
                     icons.append(Icon(embedded and section == "app", embedded, is_gray(tags),
-                                      os.path.basename(name) if segment else package,
+                                      os.path.basename(name) if segment
+                                      else bundle_name(name) if disc else package,
                                       section, dims, pixels, name))
+        problems += [(label, *u) for u in unread]
     except Exception as e:  # one bad archive must not stop the batch
         problems.append((label, "(archive)", repr(e)))
     if not count and not problems:
@@ -381,7 +489,7 @@ def write_tsv(path, header, rows):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("inputs", nargs="+", help="archives, files or folders")
+    ap.add_argument("inputs", nargs="+", help="archives, NeXT CD images, files or folders")
     ap.add_argument("-o", "--out", required=True, help="output folder (new or empty)")
     ap.add_argument("-s", "--size", type=int, default=48,
                     help="keep only SIZE x SIZE images; 0 keeps every size (default: 48)")
